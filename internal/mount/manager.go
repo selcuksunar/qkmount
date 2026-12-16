@@ -86,6 +86,25 @@ func (m *Manager) SetAutoRestart(v bool) {
 
 // Start launches the mount for a connection.
 func (m *Manager) Start(c *config.Connection) error {
+	reserved := make([]string, 0)
+	for _, other := range m.store.List() {
+		if other.ID != c.ID && other.MountPoint != "" {
+			reserved = append(reserved, other.MountPoint)
+		}
+	}
+	mp, changed, err := PrepareMountPoint(c.MountPoint, reserved)
+	if err != nil {
+		return err
+	}
+	if changed {
+		updated := *c
+		updated.MountPoint = mp
+		if err := m.store.Update(&updated); err != nil {
+			return fmt.Errorf("save Windows drive assignment: %w", err)
+		}
+		c = &updated
+	}
+
 	m.mu.Lock()
 	if existing, ok := m.insts[c.ID]; ok && existing.status != StatusStopped {
 		m.mu.Unlock()
@@ -107,7 +126,7 @@ func (m *Manager) spawn(it *inst) error {
 	if mp == "" {
 		return fmt.Errorf("connection %q has no mount point", it.conn.Name)
 	}
-	if err := os.MkdirAll(mp, 0o755); err != nil {
+	if err := EnsureMountPoint(mp); err != nil {
 		m.fail(it, fmt.Sprintf("cannot create mount point: %v", err))
 		return err
 	}
@@ -371,3 +390,4 @@ func min(a, b int) int {
 	}
 	return b
 }
+

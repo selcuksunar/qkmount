@@ -307,7 +307,7 @@ func childMount(dir, connID string) {
 	if c.MountPoint == "" {
 		die("child: no mount point")
 	}
-	if err := os.MkdirAll(c.MountPoint, 0o755); err != nil {
+	if err := mount.EnsureMountPoint(c.MountPoint); err != nil {
 		die("child: %v", err)
 	}
 	fmt.Printf("mounted %s at %s\n", c.Name, c.MountPoint)
@@ -434,6 +434,22 @@ func cmdMountOrUnmount(name, action string) {
 		return
 	}
 	// Foreground mount.
+	reserved := make([]string, 0)
+	for _, other := range store.List() {
+		if other.ID != c.ID && other.MountPoint != "" {
+			reserved = append(reserved, other.MountPoint)
+		}
+	}
+	mp, changed, err := mount.PrepareMountPoint(c.MountPoint, reserved)
+	if err != nil {
+		die("%v", err)
+	}
+	if changed {
+		c.MountPoint = mp
+		if err := store.Update(c); err != nil {
+			die("save Windows drive assignment: %v", err)
+		}
+	}
 	be, err := config.BuildBackend(c)
 	if err != nil {
 		die("%v", err)
@@ -441,7 +457,9 @@ func cmdMountOrUnmount(name, action string) {
 	if err := be.Init(); err != nil {
 		die("connection failed: %v", err)
 	}
-	_ = os.MkdirAll(c.MountPoint, 0o755)
+	if err := mount.EnsureMountPoint(c.MountPoint); err != nil {
+		die("%v", err)
+	}
 	if err := mount.Serve(be, c.Name, c.MountPoint, c.ReadOnly); err != nil {
 		die("%v", err)
 	}
@@ -764,3 +782,4 @@ func stringsCut(s, sep string) (string, string, bool) {
 }
 
 var _ = filepath.Join
+

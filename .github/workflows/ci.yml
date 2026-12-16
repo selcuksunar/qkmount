@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  linux:
     name: build · vet · test (Linux)
     runs-on: ubuntu-latest
     steps:
@@ -33,3 +33,37 @@ jobs:
 
       - name: Test
         run: go test -tags fuse3 ./...
+
+  windows:
+    name: build · vet · test (Windows 10 x64)
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: "0"
+      GOAMD64: v1
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test Windows code
+        run: go test ./...
+
+      - name: Vet Windows code
+        run: go vet ./...
+
+      - name: Build Windows 10 executable
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          go build -trimpath -ldflags "-s -w" -o dist/qkmount.exe ./cmd/qkmount
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v7
+        with:
+          name: qkmount-windows-amd64
+          path: dist/qkmount.exe
+          if-no-files-found: error
+

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -184,7 +185,7 @@ func (s *Store) Add(c *Connection) error {
 	if c.Options == nil {
 		c.Options = map[string]string{}
 	}
-	if c.MountPoint == "" {
+	if c.MountPoint == "" && runtime.GOOS != "windows" {
 		c.MountPoint = filepath.Join(s.data.Settings.MountRoot, sanitize(c.Name))
 	}
 	s.data.Connections = append(s.data.Connections, c)
@@ -266,3 +267,4 @@ func newID() string {
 // BuildBackend is wired up by package backend's registry; declared here to
 // avoid an import cycle.  Set from main.
 var BuildBackend func(c *Connection) (backend.Backend, error)
+

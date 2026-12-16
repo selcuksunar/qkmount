@@ -1,8 +1,9 @@
+//go:build !windows
+
 // Package tray implements a native system-tray icon for QKMount using the
 // freedesktop StatusNotifierItem + com.canonical.dbusmenu protocols over the
 // session D-Bus.  It needs no C libraries or GTK headers, so it stays
-// lightweight and cross-platform (on non-Linux systems it simply reports that
-// no tray host is available and the daemon keeps running).
+// lightweight on desktops that provide a StatusNotifier host.
 package tray
 
 import (
@@ -324,3 +325,4 @@ func itemProps(it Item) map[string]dbus.Variant {
 }
 
 var _ = sort.Ints
+

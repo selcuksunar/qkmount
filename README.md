@@ -18,8 +18,8 @@ $ qkmount ui                     # open the UI, start the daemon
 - **One small binary** (~12 MB, no runtime, no Python/Node).
 - **Doesn't lose mounts.** A supervisor watches every mount and reconnects
   automatically (exponential backoff, capped at 60 s).
-- **Native tray** (StatusNotifierItem/DBus) with per-connection mount toggles,
-  plus an app launcher and login autostart.
+- **Native tray** (Win32 on Windows, StatusNotifierItem/DBus elsewhere) with
+  per-connection mount toggles, plus an app launcher and login autostart.
 - **Embedded web UI**, styled after Mountain Duck's connection list.
 - **Import from rclone** — including OAuth tokens and de-obfuscated passwords —
   so existing Drive/Dropbox/OneDrive/SFTP logins keep working.
@@ -149,6 +149,11 @@ starts and kept mounted while it runs.
 The config directory defaults to `~/.config/qkmount` and can be overridden with
 `QKMOUNT_CONFIG_DIR`.
 
+On Windows, QKMount uses a native drive letter instead of a Unix-style mount
+directory. If no drive is selected, it assigns the highest available letter
+from `Z:` down to `D:` and saves that choice. Existing directory-style Windows
+mount points are migrated the next time that connection is mounted.
+
 ## Web UI and tray
 
 - The UI is served at `http://127.0.0.1:8321/` (change the port/bind in
@@ -245,8 +250,9 @@ QKMount is honest software; here is what it does *not* do well yet.
 - **Rename of remote directories** works where the provider supports it
   (Drive/Dropbox/OneDrive/WebDAV/SMB/local); prefix-only stores (S3/Azure/B2)
   surface directories but cannot rename them server-side.
-- The tray uses the freedesktop StatusNotifierItem protocol; on desktops
-  without a StatusNotifier host it simply won't appear (the daemon still runs).
+- On Windows the tray uses the native notification area. On Linux/macOS it uses
+  the freedesktop StatusNotifierItem protocol; on desktops without a
+  StatusNotifier host it simply won't appear (the daemon still runs).
 
 ## Architecture
 
@@ -294,3 +300,4 @@ Bug reports, fixes and new backends are welcome — see
 ## License
 
 [MIT](LICENSE).
+

@@ -43,8 +43,8 @@ func New(be backend.Backend, name string, readOnly bool) *FS {
 		be:       be,
 		name:     name,
 		readOnly: readOnly,
-		uid:      uint32(os.Getuid()),
-		gid:      uint32(os.Getgid()),
+		uid:      currentUID(),
+		gid:      currentGID(),
 		nextFh:   1,
 		open:     map[uint64]*openFile{},
 	}
@@ -478,3 +478,4 @@ func (fs *FS) Release(path string, fh uint64) int {
 	}
 	return 0
 }
+
