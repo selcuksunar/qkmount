@@ -2,6 +2,7 @@ package mount
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,6 +46,8 @@ type inst struct {
 	since    time.Time
 	stopped  bool
 	logPath  string
+	control  io.WriteCloser
+	done     chan struct{}
 }
 
 // Manager supervises mount child processes.
@@ -139,17 +142,26 @@ func (m *Manager) spawn(it *inst) error {
 		return nil
 	}
 
-	logf, err := os.OpenFile(it.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	logf, err := newRotatingLog(it.logPath, mountLogMaxBytes, mountLogBackups)
 	if err != nil {
 		logf = nil
 	}
 	cmd := exec.Command(m.self, "__mount", m.configDir, it.conn.ID)
+	control, controlErr := cmd.StdinPipe()
+	if controlErr != nil {
+		if logf != nil {
+			_ = logf.Close()
+		}
+		m.fail(it, fmt.Sprintf("create mount control channel: %v", controlErr))
+		return controlErr
+	}
 	cmd.Env = append(os.Environ(), "QKMOUNT_CHILD=1")
 	cmd.Stdout = logf
 	cmd.Stderr = logf
 	cmd.SysProcAttr = sysProcAttr()
 
 	if err := cmd.Start(); err != nil {
+		_ = control.Close()
 		if logf != nil {
 			logf.Close()
 		}
@@ -158,20 +170,28 @@ func (m *Manager) spawn(it *inst) error {
 	}
 
 	m.mu.Lock()
+	done := make(chan struct{})
 	it.cmd = cmd
+	it.control = control
+	it.done = done
 	it.pid = cmd.Process.Pid
 	it.status = StatusMounting
 	m.mu.Unlock()
 
-	go m.pollReady(it)
-	go m.watch(it, logf)
+	go m.pollReady(it, done)
+	go m.watch(it, logf, done)
 	return nil
 }
 
 // pollReady waits until the mountpoint appears (or the process dies).
-func (m *Manager) pollReady(it *inst) {
+func (m *Manager) pollReady(it *inst, done <-chan struct{}) {
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
+		select {
+		case <-done:
+			return
+		default:
+		}
 		m.mu.Lock()
 		stopped := it.stopped
 		status := it.status
@@ -189,26 +209,38 @@ func (m *Manager) pollReady(it *inst) {
 			m.mu.Unlock()
 			return
 		}
-		time.Sleep(300 * time.Millisecond)
+		select {
+		case <-done:
+			return
+		case <-time.After(300 * time.Millisecond):
+		}
 	}
 	// Timed out but process may still be up; report as error.
 	m.mu.Lock()
 	if it.status == StatusMounting {
 		it.status = StatusError
 		it.message = "mount timed out"
+		cmd := it.cmd
+		m.mu.Unlock()
+		if cmd != nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		return
 	}
 	m.mu.Unlock()
 }
 
 // watch reaps the child and restarts it if it dies unexpectedly.
-func (m *Manager) watch(it *inst, logf *os.File) {
+func (m *Manager) watch(it *inst, logf io.Closer, done chan struct{}) {
 	err := it.cmd.Wait()
+	close(done)
 	if logf != nil {
 		logf.Close()
 	}
 	m.mu.Lock()
 	stopped := it.stopped
 	it.pid = 0
+	it.control = nil
 	m.mu.Unlock()
 	if stopped {
 		m.mu.Lock()
@@ -274,17 +306,32 @@ func (m *Manager) Stop(connID string) error {
 	}
 	it.stopped = true
 	cmd := it.cmd
+	control := it.control
+	done := it.done
 	mp := it.conn.MountPoint
 	m.mu.Unlock()
 
-	// Unmount first; the FUSE process normally exits on its own afterwards.
-	ForceUnmount(mp)
 	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Signal(os.Interrupt)
-		time.Sleep(200 * time.Millisecond)
-		if !processExited(cmd) {
+		// Ask the child to invoke FileSystemHost.Unmount so open handles are
+		// flushed and Destroy runs. Force termination is only a fallback.
+		if control != nil {
+			_, _ = io.WriteString(control, "unmount\n")
+			_ = control.Close()
+		}
+		graceful := false
+		if done != nil {
+			select {
+			case <-done:
+				graceful = true
+			case <-time.After(5 * time.Second):
+			}
+		}
+		if !graceful {
+			_ = ForceUnmount(mp)
 			_ = cmd.Process.Kill()
 		}
+	} else {
+		_ = ForceUnmount(mp)
 	}
 	m.mu.Lock()
 	it.status = StatusStopped
@@ -306,12 +353,14 @@ func (m *Manager) StopAll() {
 	}
 }
 
-// IsRunning reports whether a connection currently has a live process.
+// IsRunning reports whether a connection is actively managed, including a
+// reconnect backoff after an error. Treating backoff as running lets edits
+// stop the old retry loop before starting the updated connection.
 func (m *Manager) IsRunning(connID string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	it, ok := m.insts[connID]
-	return ok && (it.status == StatusMounted || it.status == StatusMounting)
+	return ok && !it.stopped && it.status != StatusStopped
 }
 
 // Snapshot returns the current state of all known connections.
@@ -377,17 +426,9 @@ func tailLog(path string, n int) string {
 	return strings.TrimSpace(string(buf))
 }
 
-func processExited(cmd *exec.Cmd) bool {
-	if cmd == nil || cmd.ProcessState != nil {
-		return true
-	}
-	return false
-}
-
 func min(a, b int) int {
 	if a < b {
 		return a
 	}
 	return b
 }
-

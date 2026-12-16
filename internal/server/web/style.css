@@ -130,8 +130,20 @@ button.danger { color: var(--red); border-color: #f3c6c6; }
   width: 100%; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; font: inherit; background: #fff;
 }
 .field input:focus, .field select:focus { outline: 2px solid #bfd3ff; border-color: var(--accent); }
-.field.checkbox { display: flex; align-items: center; gap: 9px; }
+.field.checkbox { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
 .field.checkbox label { margin: 0; color: var(--text); }
+.field.checkbox .field-help { flex-basis: 100%; margin-left: 24px; }
+.field-help { color: var(--muted); font-size: 11.5px; margin-top: 5px; }
+.field input[readonly] { background: #f4f6f8; color: var(--muted); }
+.auth-choice > label { margin-bottom: 8px; }
+.auth-switch-row { display: flex; align-items: center; gap: 10px; color: var(--text); }
+.switch { position: relative; display: inline-block !important; width: 42px; height: 24px; margin: 0 !important; }
+.switch input { opacity: 0; width: 0; height: 0; }
+.switch-slider { position: absolute; inset: 0; cursor: pointer; border-radius: 999px; background: #cbd5e1; transition: .18s; }
+.switch-slider::before { content: ""; position: absolute; width: 18px; height: 18px; left: 3px; top: 3px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.25); transition: .18s; }
+.switch input:checked + .switch-slider { background: var(--accent); }
+.switch input:checked + .switch-slider::before { transform: translateX(18px); }
+.clear-secret { display: flex !important; align-items: center; gap: 7px; margin-top: 7px !important; color: var(--text) !important; }
 .fields { margin: 4px 0 8px; }
 .advanced { margin: 10px 0 4px; border-top: 1px solid var(--line); padding-top: 12px; }
 .advanced summary { cursor: pointer; color: var(--muted); font-size: 13px; margin-bottom: 10px; }

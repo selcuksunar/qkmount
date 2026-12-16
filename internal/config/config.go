@@ -21,7 +21,7 @@ var sensitiveKeys = map[string]bool{
 	"password": true, "pass": true, "secret": true, "secret_key": true,
 	"access_key": false, // access keys are not secret on their own
 	"token":      true, "refresh_token": true, "client_secret": true, "key": true,
-	"private_key": true, "passphrase": true,
+	"passphrase": true,
 }
 
 // Connection is a single saved remote/server.
@@ -207,6 +207,14 @@ func (s *Store) Update(c *Connection) error {
 				merged[k] = v
 			}
 			for k, v := range c.Options {
+				if strings.HasSuffix(k, "__clear") && v == "1" {
+					delete(merged, strings.TrimSuffix(k, "__clear"))
+				}
+			}
+			for k, v := range c.Options {
+				if strings.HasSuffix(k, "__clear") {
+					continue
+				}
 				if v == "" && sensitiveKeys[k] {
 					continue // blank secret means "leave it as it was"
 				}
@@ -243,6 +251,9 @@ func (c *Connection) Redacted() *Connection {
 	cp := *c
 	cp.Options = map[string]string{}
 	for k, v := range c.Options {
+		if strings.HasSuffix(k, "__clear") {
+			continue
+		}
 		if sensitiveKeys[k] && v != "" {
 			cp.Options[k] = ""
 			cp.Options[k+"__set"] = "1"
@@ -267,4 +278,3 @@ func newID() string {
 // BuildBackend is wired up by package backend's registry; declared here to
 // avoid an import cycle.  Set from main.
 var BuildBackend func(c *Connection) (backend.Backend, error)
-

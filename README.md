@@ -64,6 +64,18 @@ assets so you can verify the download. You only need the **runtime** FUSE layer
 for your OS — `libfuse3` (Linux), [macFUSE](https://macfuse.github.io/) (macOS)
 or [WinFsp](https://winfsp.dev/) (Windows).
 
+#### Windows installer
+
+Each release also publishes a per-user installer,
+`qkmount_<ver>_windows_<amd64|arm64>_setup.exe`. It needs no administrator
+rights, installs into `%LocalAppData%\Programs\QKMount`, adds Start Menu
+entries and an Add/Remove Programs listing, and offers to start QKMount at
+sign-in (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`). The installer
+only checks for [WinFsp](https://winfsp.dev/) — it never installs or updates
+the driver itself; if WinFsp is missing it offers the official download page
+after setup finishes. Uninstalling removes the application and the startup
+entry but keeps your connections and credentials in `%AppData%\qkmount`.
+
 ### Build requirements
 
 QKMount links to the platform FUSE implementation through cgo:
@@ -154,6 +166,19 @@ directory. If no drive is selected, it assigns the highest available letter
 from `Z:` down to `D:` and saves that choice. Existing directory-style Windows
 mount points are migrated the next time that connection is mounted.
 
+### SFTP authentication and reliability
+
+The connection editor has a Password / Private key switch. In private-key
+mode, leaving the key path blank uses `~/.ssh/id_ed25519`; the key passphrase
+is optional and may be explicitly cleared. QKMount sends SSH keepalives and
+automatically reconnects a dead session for safe read/metadata operations.
+Writes are not replayed after an uncertain transport failure.
+
+On the first successful connection QKMount saves the server's SHA-256 host-key
+fingerprint. A changed key is rejected. After independently confirming that a
+server was legitimately rebuilt or moved, edit the connection and enable
+**Trust the server key on next connection** once to replace the saved key.
+
 ## Web UI and tray
 
 - The UI is served at `http://127.0.0.1:8321/` (change the port/bind in
@@ -161,6 +186,10 @@ mount points are migrated the next time that connection is mounted.
   them, and mount/unmount with one click.
 - The **tray icon** shows every connection; left-click opens the UI, and each
   connection is a one-click mount toggle.
+- On Windows the tray menu is drawn natively (icons, status per connection,
+  and a **Start with Windows** toggle), follows the system light/dark theme
+  and high-contrast setting live each time it opens, and runs without a
+  console window via `qkmount-launcher.exe`.
 
 ## Where things live
 
@@ -170,6 +199,11 @@ mount points are migrated the next time that connection is mounted.
 | `~/.config/qkmount/logs/` | Per-mount logs |
 | `~/.config/qkmount/daemon.log` | Daemon log (when started in background) |
 | `~/QKMount/<name>` | Default mount points |
+
+On Windows these live under `%AppData%\qkmount` instead of `~/.config/qkmount`.
+
+Per-mount logs rotate at 5 MiB and retain three backups. Error entries include
+the filesystem operation and remote path that failed.
 
 ## Security and credentials
 
@@ -300,4 +334,3 @@ Bug reports, fixes and new backends are welcome — see
 ## License
 
 [MIT](LICENSE).
-

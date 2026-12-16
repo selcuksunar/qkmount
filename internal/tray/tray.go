@@ -31,8 +31,12 @@ const (
 type Item struct {
 	ID        int32
 	Label     string
+	Secondary string
+	Icon      string
 	Action    string
 	Enabled   bool
+	Checked   bool
+	Header    bool
 	Separator bool
 }
 
@@ -325,4 +329,3 @@ func itemProps(it Item) map[string]dbus.Variant {
 }
 
 var _ = sort.Ints
-

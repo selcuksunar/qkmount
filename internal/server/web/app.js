@@ -8,10 +8,16 @@ const TYPES = {
       { k: "host", label: "Server", ph: "example.com", req: true },
       { k: "port", label: "Port", ph: "22" },
       { k: "user", label: "Username", req: true },
-      { k: "password", label: "Password", type: "password" },
-      { k: "private_key", label: "Private key file (optional)", ph: "~/.ssh/id_ed25519" },
-      { k: "passphrase", label: "Key passphrase", type: "password" },
+      { k: "auth_method", label: "Authentication", type: "auth-switch" },
+      { k: "password", label: "Password", type: "password", auth: "password" },
+      { k: "private_key", label: "Private key file", ph: "~/.ssh/id_ed25519", auth: "key",
+        help: "Leave blank to use ~/.ssh/id_ed25519" },
+      { k: "passphrase", label: "Key passphrase (optional)", type: "password", auth: "key", clearable: true },
       { k: "path", label: "Remote path", ph: "/" },
+      { k: "host_key_sha256", label: "Saved server identity", readonly: true,
+        help: "Saved automatically on the first successful connection." },
+      { k: "trust_new_host_key", label: "Trust the server key on next connection", type: "bool",
+        help: "Enable only after confirming that the server was legitimately changed or reinstalled." },
     ],
   },
   ftp: {
@@ -286,18 +292,45 @@ function renderFields(existing) {
   const fields = (schema && schema.fields) || [];
   for (const f of fields) {
     const wrap = document.createElement("div");
-    wrap.className = "field" + (f.type === "bool" ? " checkbox" : "");
+    wrap.className = "field" + (f.type === "bool" ? " checkbox" : "") + (f.auth ? ` auth-${f.auth}` : "");
     const val = existing && existing.options ? existing.options[f.k] : "";
-    if (f.type === "bool") {
+    if (f.type === "auth-switch") {
+      const saved = val || ((existing && existing.options && existing.options.private_key) ? "key" : "password");
+      wrap.className += " auth-choice";
+      wrap.innerHTML = `<label>${escapeHtml(f.label)}</label>
+        <div class="auth-switch-row">
+          <span>Password</span>
+          <label class="switch" aria-label="Use private key authentication">
+            <input type="checkbox" id="f-${f.k}" ${saved === "key" ? "checked" : ""}>
+            <span class="switch-slider"></span>
+          </label>
+          <span>Private key</span>
+        </div>`;
+    } else if (f.type === "bool") {
       wrap.innerHTML = `<input type="checkbox" id="f-${f.k}" ${val === "1" || val === "true" ? "checked" : ""}>
         <label for="f-${f.k}">${escapeHtml(f.label)}</label>`;
     } else {
       const inputType = f.type === "password" ? "password" : "text";
       wrap.innerHTML = `<label>${escapeHtml(f.label)}${f.req ? " *" : ""}</label>
-        <input type="${inputType}" id="f-${f.k}" placeholder="${escapeHtml(f.ph || "")}" value="${escapeHtml(val || "")}">`;
+        <input type="${inputType}" id="f-${f.k}" placeholder="${escapeHtml(f.ph || "")}" value="${escapeHtml(val || "")}" ${f.readonly ? "readonly" : ""}>`;
+      if (f.clearable && existing && existing.options && existing.options[f.k + "__set"]) {
+        wrap.innerHTML += `<label class="clear-secret"><input type="checkbox" id="f-${f.k}-clear"> Use an empty passphrase (clear saved value)</label>`;
+      }
     }
+    if (f.help) wrap.innerHTML += `<div class="field-help">${escapeHtml(f.help)}</div>`;
     box.appendChild(wrap);
   }
+  if (type === "sftp") {
+    const auth = $("f-auth_method");
+    if (auth) auth.onchange = updateSFTPAuthFields;
+    updateSFTPAuthFields();
+  }
+}
+
+function updateSFTPAuthFields() {
+  const useKey = !!($("f-auth_method") && $("f-auth_method").checked);
+  document.querySelectorAll("#m-fields .auth-password").forEach((el) => el.classList.toggle("hidden", useKey));
+  document.querySelectorAll("#m-fields .auth-key").forEach((el) => el.classList.toggle("hidden", !useKey));
 }
 
 function collect() {
@@ -307,8 +340,14 @@ function collect() {
   for (const f of (schema && schema.fields) || []) {
     const el = $("f-" + f.k);
     if (!el) continue;
-    if (f.type === "bool") options[f.k] = el.checked ? "1" : "0";
+    if (f.type === "auth-switch") options[f.k] = el.checked ? "key" : "password";
+    else if (f.type === "bool") options[f.k] = el.checked ? "1" : "0";
     else options[f.k] = el.value.trim();
+    const clear = $("f-" + f.k + "-clear");
+    if (clear && clear.checked) options[f.k + "__clear"] = "1";
+  }
+  if (type === "sftp" && options.auth_method === "key" && !options.private_key) {
+    options.private_key = "~/.ssh/id_ed25519";
   }
   return {
     id: state.editing || undefined,
@@ -324,6 +363,13 @@ function collect() {
 async function save() {
   const body = collect();
   if (!body.name) { showErr("Please enter a name."); return; }
+  if (body.type === "sftp" && body.options.auth_method === "password" && !body.options.password) {
+    const existing = state.editing && state.conns.find((c) => c.id === state.editing);
+    if (!(existing && existing.options && existing.options.password__set)) {
+      showErr("Please enter the SFTP password, or select Private key.");
+      return;
+    }
+  }
   try {
     if (state.editing) {
       await api("PUT", "/api/connections/" + state.editing, body);

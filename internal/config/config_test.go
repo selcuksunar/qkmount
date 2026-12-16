@@ -79,3 +79,26 @@ func TestUpdateBlankSemantics(t *testing.T) {
 		t.Fatalf("blank non-sensitive value should clear, got %q", got.Options["user"])
 	}
 }
+
+func TestUpdateExplicitlyClearsSecret(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Connection{Name: "srv", Type: "sftp", Options: map[string]string{
+		"passphrase": "old-secret",
+	}}
+	if err := s.Add(c); err != nil {
+		t.Fatal(err)
+	}
+	edited := &Connection{ID: c.ID, Name: c.Name, Type: c.Type, Options: map[string]string{
+		"passphrase":        "",
+		"passphrase__clear": "1",
+	}}
+	if err := s.Update(edited); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.Get(c.ID).Options["passphrase"]; ok {
+		t.Fatal("passphrase was not explicitly cleared")
+	}
+}

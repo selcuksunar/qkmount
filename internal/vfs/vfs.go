@@ -77,7 +77,7 @@ func (fs *FS) dropFh(fh uint64) *openFile {
 
 // errno maps a backend error to a negative errno value. Unexpected errors are
 // logged so they surface in the mount log instead of only as an errno.
-func errno(err error) int {
+func errnoAt(op, path string, err error) int {
 	switch {
 	case err == nil:
 		return 0
@@ -88,18 +88,18 @@ func errno(err error) int {
 	case errors.Is(err, backend.ErrNotSupported):
 		return -fuse.ENOSYS
 	case errors.Is(err, backend.ErrNotDownloadable):
-		log.Printf("qkmount: %v", err)
+		log.Printf("qkmount: %s %q: %v", op, path, err)
 		return -fuse.EOPNOTSUPP
 	case errors.Is(err, io.EOF):
 		return 0
 	case errors.Is(err, backend.ErrRateLimited):
-		log.Printf("qkmount: %v (transient: the provider is rate-limiting; retry shortly or supply your own OAuth client)", err)
+		log.Printf("qkmount: %s %q: %v (transient: the provider is rate-limiting; retry shortly or supply your own OAuth client)", op, path, err)
 		return -fuse.EIO
 	case errors.Is(err, os.ErrPermission):
-		log.Printf("qkmount: %v", err)
+		log.Printf("qkmount: %s %q: %v", op, path, err)
 		return -fuse.EACCES
 	}
-	log.Printf("qkmount: %v", err)
+	log.Printf("qkmount: %s %q: %v", op, path, err)
 	return -fuse.EIO
 }
 
@@ -179,7 +179,7 @@ func (fs *FS) Getattr(path string, st *fuse.Stat_t, fh uint64) int {
 	}
 	a, err := fs.be.Stat(path)
 	if err != nil {
-		return errno(err)
+		return errnoAt("stat", path, err)
 	}
 	fillStat(st, a, fs.uid, fs.gid)
 	return 0
@@ -206,7 +206,7 @@ func (fs *FS) Access(path string, mask uint32) int {
 		return 0
 	}
 	if _, err := fs.be.Stat(path); err != nil {
-		return errno(err)
+		return errnoAt("access", path, err)
 	}
 	return 0
 }
@@ -217,7 +217,7 @@ func (fs *FS) Access(path string, mask uint32) int {
 
 func (fs *FS) Opendir(path string) (int, uint64) {
 	if _, err := fs.be.Stat(path); err != nil {
-		return errno(err), 0
+		return errnoAt("open directory", path, err), 0
 	}
 	return 0, fs.allocFh(&openFile{path: path})
 }
@@ -230,7 +230,7 @@ func (fs *FS) Readdir(path string,
 	fill("..", nil, 0)
 	entries, err := fs.be.ReadDir(path)
 	if err != nil {
-		return errno(err)
+		return errnoAt("read directory", path, err)
 	}
 	for _, e := range entries {
 		st := &fuse.Stat_t{}
@@ -252,7 +252,7 @@ func (fs *FS) Mkdir(path string, mode uint32) int {
 		return -fuse.EROFS
 	}
 	if err := fs.be.Mkdir(path, mode); err != nil {
-		return errno(err)
+		return errnoAt("create directory", path, err)
 	}
 	return 0
 }
@@ -262,7 +262,7 @@ func (fs *FS) Rmdir(path string) int {
 		return -fuse.EROFS
 	}
 	if err := fs.be.RemoveDir(path); err != nil {
-		return errno(err)
+		return errnoAt("remove directory", path, err)
 	}
 	return 0
 }
@@ -272,7 +272,7 @@ func (fs *FS) Unlink(path string) int {
 		return -fuse.EROFS
 	}
 	if err := fs.be.Remove(path); err != nil {
-		return errno(err)
+		return errnoAt("remove file", path, err)
 	}
 	return 0
 }
@@ -282,7 +282,7 @@ func (fs *FS) Rename(oldpath, newpath string) int {
 		return -fuse.EROFS
 	}
 	if err := fs.be.Rename(oldpath, newpath); err != nil {
-		return errno(err)
+		return errnoAt("rename", oldpath+" -> "+newpath, err)
 	}
 	return 0
 }
@@ -292,7 +292,7 @@ func (fs *FS) Chmod(path string, mode uint32) int {
 		return 0 // silently ignore; many backends have no permissions
 	}
 	if err := fs.be.Chmod(path, mode); err != nil {
-		return errno(err)
+		return errnoAt("change mode", path, err)
 	}
 	return 0
 }
@@ -304,7 +304,7 @@ func (fs *FS) Utimens(path string, tmsp []fuse.Timespec) int {
 	atime := time.Unix(tmsp[0].Sec, tmsp[0].Nsec)
 	mtime := time.Unix(tmsp[1].Sec, tmsp[1].Nsec)
 	if err := fs.be.Chtimes(path, atime, mtime); err != nil {
-		return errno(err)
+		return errnoAt("change times", path, err)
 	}
 	return 0
 }
@@ -322,13 +322,13 @@ func (fs *FS) Open(path string, flags int) (int, uint64) {
 		truncate := flags&fuse.O_TRUNC != 0
 		of, err := fs.openForWrite(path, truncate)
 		if err != nil {
-			return errno(err), 0
+			return errnoAt("open for write", path, err), 0
 		}
 		return 0, fs.allocFh(of)
 	}
 	rh, err := fs.be.OpenRead(path)
 	if err != nil {
-		return errno(err), 0
+		return errnoAt("open for read", path, err), 0
 	}
 	of := &openFile{path: path, r: rh, size: rh.Size()}
 	return 0, fs.allocFh(of)
@@ -340,7 +340,7 @@ func (fs *FS) Create(path string, flags int, mode uint32) (int, uint64) {
 	}
 	of, err := fs.openForWrite(path, true)
 	if err != nil {
-		return errno(err), 0
+		return errnoAt("create file", path, err), 0
 	}
 	return 0, fs.allocFh(of)
 }
@@ -412,7 +412,7 @@ func (fs *FS) Read(path string, buff []byte, ofst int64, fh uint64) int {
 	if err == nil || err == io.EOF {
 		return 0
 	}
-	return errno(err)
+	return errnoAt("read file", path, err)
 }
 
 func (fs *FS) Write(path string, buff []byte, ofst int64, fh uint64) int {
@@ -425,7 +425,7 @@ func (fs *FS) Write(path string, buff []byte, ofst int64, fh uint64) int {
 	}
 	n, err := of.w.WriteAt(buff, ofst)
 	if err != nil {
-		return errno(err)
+		return errnoAt("write file", path, err)
 	}
 	return n
 }
@@ -436,12 +436,12 @@ func (fs *FS) Truncate(path string, size int64, fh uint64) int {
 	}
 	if of := fs.getFh(fh); of != nil && of.w != nil {
 		if err := of.w.Truncate(size); err != nil {
-			return errno(err)
+			return errnoAt("truncate open file", path, err)
 		}
 		return 0
 	}
 	if err := fs.be.Truncate(path, size); err != nil {
-		return errno(err)
+		return errnoAt("truncate file", path, err)
 	}
 	return 0
 }
@@ -449,7 +449,7 @@ func (fs *FS) Truncate(path string, size int64, fh uint64) int {
 func (fs *FS) Flush(path string, fh uint64) int {
 	if of := fs.getFh(fh); of != nil && of.w != nil {
 		if err := of.w.Flush(); err != nil {
-			return errno(err)
+			return errnoAt("flush file", path, err)
 		}
 	}
 	return 0
@@ -474,8 +474,7 @@ func (fs *FS) Release(path string, fh uint64) int {
 		_ = of.r.Close()
 	}
 	if firstErr != nil {
-		return errno(firstErr)
+		return errnoAt("close file", path, firstErr)
 	}
 	return 0
 }
-

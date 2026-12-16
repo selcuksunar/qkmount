@@ -10,6 +10,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -208,6 +209,13 @@ func startTray(mgr *mount.Manager, store *config.Store, bind string, port int) *
 		switch {
 		case action == "open":
 			cmdOpenURL(uiURL)
+		case action == "logs":
+			cmdOpenPath(filepath.Join(configDir(), "logs"))
+		case action == "autostart":
+			enabled, _ := autostartEnabled()
+			if err := setAutostart(!enabled); err != nil {
+				fmt.Fprintf(os.Stderr, "qkmount: autostart: %v\n", err)
+			}
 		case action == "quit":
 			mgr.StopAll()
 			time.Sleep(200 * time.Millisecond)
@@ -227,30 +235,46 @@ func startTray(mgr *mount.Manager, store *config.Store, bind string, port int) *
 	}
 	items := func() []tray.Item {
 		out := []tray.Item{
-			{ID: 1, Label: "Open QKMount", Action: "open", Enabled: true},
-			{ID: 2, Separator: true},
+			{ID: 1, Label: "QKMount", Secondary: "Running", Header: true},
+			{ID: 2, Label: "Open QKMount", Icon: "open", Action: "open", Enabled: true},
+			{ID: 10, Separator: true},
+			{ID: 3, Label: "CONNECTIONS", Header: true},
 		}
-		running := map[string]bool{}
+		status := map[string]mount.Instance{}
 		for _, inst := range mgr.Snapshot() {
-			if inst.Status == mount.StatusMounted || inst.Status == mount.StatusMounting {
-				running[inst.ConnID] = true
-			}
+			status[inst.ConnID] = inst
 		}
 		conns := store.List()
 		id := int32(100)
-		for _, c := range conns {
-			label := "  " + c.Name
-			if running[c.ID] {
-				label = "● " + c.Name
-			} else {
-				label = "○ " + c.Name
-			}
-			out = append(out, tray.Item{ID: id, Label: label, Action: "toggle:" + c.ID, Enabled: true})
+		if len(conns) == 0 {
+			out = append(out, tray.Item{ID: id, Label: "No connections", Icon: "drive-off", Enabled: false})
 			id++
 		}
+		for _, c := range conns {
+			inst := status[c.ID]
+			icon := "drive-off"
+			state := "Stopped"
+			switch inst.Status {
+			case mount.StatusMounted:
+				icon, state = "drive-mounted", "Mounted"
+			case mount.StatusMounting:
+				icon, state = "drive-mounting", "Connecting"
+			case mount.StatusError:
+				icon, state = "drive-error", "Error"
+			}
+			secondary := state
+			if c.MountPoint != "" {
+				secondary = c.MountPoint + "  " + state
+			}
+			out = append(out, tray.Item{ID: id, Label: c.Name, Secondary: secondary, Icon: icon, Action: "toggle:" + c.ID, Enabled: true})
+			id++
+		}
+		autostart, _ := autostartEnabled()
 		out = append(out,
 			tray.Item{ID: 5000, Separator: true},
-			tray.Item{ID: 5001, Label: "Quit QKMount", Action: "quit", Enabled: true},
+			tray.Item{ID: 5001, Label: "Start with Windows", Icon: "startup", Checked: autostart, Action: "autostart", Enabled: true},
+			tray.Item{ID: 5002, Label: "Open logs", Icon: "logs", Action: "logs", Enabled: true},
+			tray.Item{ID: 5003, Label: "Quit QKMount", Icon: "quit", Action: "quit", Enabled: true},
 		)
 		return out
 	}
@@ -283,6 +307,21 @@ func cmdOpenURL(url string) {
 	}
 }
 
+func cmdOpenPath(path string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", path)
+	case "windows":
+		cmd = exec.Command("explorer", path)
+	default:
+		cmd = exec.Command("xdg-open", path)
+	}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, path)
+	}
+}
+
 // --------------------------------------------------------------------------
 // child: actually mount (blocks)
 // --------------------------------------------------------------------------
@@ -304,6 +343,14 @@ func childMount(dir, connID string) {
 	if err := be.Init(); err != nil {
 		die("child: connection failed: %v", err)
 	}
+	if c.Type == "sftp" {
+		// The SFTP backend pins the first observed host key (or a user-
+		// approved replacement) into the options map during Init.
+		if err := store.Update(c); err != nil {
+			_ = be.Close()
+			die("child: save SFTP server identity: %v", err)
+		}
+	}
 	if c.MountPoint == "" {
 		die("child: no mount point")
 	}
@@ -311,7 +358,14 @@ func childMount(dir, connID string) {
 		die("child: %v", err)
 	}
 	fmt.Printf("mounted %s at %s\n", c.Name, c.MountPoint)
-	if err := mount.Serve(be, c.Name, c.MountPoint, c.ReadOnly); err != nil {
+	stop := make(chan struct{})
+	go func() {
+		// The supervisor owns stdin and writes one line to request a clean
+		// FileSystemHost.Unmount. EOF also means the parent went away.
+		_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+		close(stop)
+	}()
+	if err := mount.ServeControlled(be, c.Name, c.MountPoint, c.ReadOnly, stop); err != nil {
 		die("child: %v", err)
 	}
 }
@@ -554,29 +608,14 @@ func cmdAutostart(args []string) {
 	if len(args) == 0 {
 		die("autostart requires 'on' or 'off'")
 	}
-	base, err := os.UserConfigDir()
-	if err != nil {
-		die("autostart: %v", err)
-	}
-	dir := filepath.Join(base, "autostart")
-	path := filepath.Join(dir, "qkmount.desktop")
 	switch args[0] {
 	case "on", "enable":
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := setAutostart(true); err != nil {
 			die("autostart: %v", err)
 		}
-		self, err := os.Executable()
-		if err != nil {
-			self = "qkmount"
-		}
-		entry := "[Desktop Entry]\nType=Application\nName=QKMount\nComment=Mount cloud drives locally\n" +
-			"Exec=" + self + " serve\nIcon=qkmount\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
-		if err := os.WriteFile(path, []byte(entry), 0o644); err != nil {
-			die("autostart: %v", err)
-		}
-		fmt.Printf("autostart enabled (%s)\n", path)
+		fmt.Println("autostart enabled")
 	case "off", "disable":
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		if err := setAutostart(false); err != nil {
 			die("autostart: %v", err)
 		}
 		fmt.Println("autostart disabled")
@@ -782,4 +821,3 @@ func stringsCut(s, sep string) (string, string, bool) {
 }
 
 var _ = filepath.Join
-

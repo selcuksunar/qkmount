@@ -4,6 +4,7 @@
 package tray
 
 import (
+	_ "embed"
 	"fmt"
 	"os"
 	"runtime"
@@ -33,10 +34,15 @@ const (
 	idiApplication = 32512
 )
 
+//go:embed assets/qkmount-tray.png
+var trayPNG []byte
+
 var (
 	user32               = syscall.NewLazyDLL("user32.dll")
 	shell32              = syscall.NewLazyDLL("shell32.dll")
 	kernel32             = syscall.NewLazyDLL("kernel32.dll")
+	gdiplus              = syscall.NewLazyDLL("gdiplus.dll")
+	shlwapi              = syscall.NewLazyDLL("shlwapi.dll")
 	procRegisterClassEx  = user32.NewProc("RegisterClassExW")
 	procCreateWindowEx   = user32.NewProc("CreateWindowExW")
 	procDefWindowProc    = user32.NewProc("DefWindowProcW")
@@ -47,6 +53,7 @@ var (
 	procDispatchMessage  = user32.NewProc("DispatchMessageW")
 	procPostQuitMessage  = user32.NewProc("PostQuitMessage")
 	procLoadIcon         = user32.NewProc("LoadIconW")
+	procDestroyIcon      = user32.NewProc("DestroyIcon")
 	procCreatePopupMenu  = user32.NewProc("CreatePopupMenu")
 	procAppendMenu       = user32.NewProc("AppendMenuW")
 	procTrackPopupMenu   = user32.NewProc("TrackPopupMenu")
@@ -55,6 +62,12 @@ var (
 	procSetForeground    = user32.NewProc("SetForegroundWindow")
 	procShellNotifyIcon  = shell32.NewProc("Shell_NotifyIconW")
 	procGetModuleHandle  = kernel32.NewProc("GetModuleHandleW")
+	procGdiplusStartup   = gdiplus.NewProc("GdiplusStartup")
+	procGdiplusShutdown  = gdiplus.NewProc("GdiplusShutdown")
+	procLoadImageStream  = gdiplus.NewProc("GdipLoadImageFromStream")
+	procCreateHICON      = gdiplus.NewProc("GdipCreateHICONFromBitmap")
+	procDisposeImage     = gdiplus.NewProc("GdipDisposeImage")
+	procCreateMemStream  = shlwapi.NewProc("SHCreateMemStream")
 
 	windowCallback = syscall.NewCallback(windowProc)
 	trays          sync.Map // map[uintptr]*Tray, keyed by HWND
@@ -64,8 +77,12 @@ var (
 type Item struct {
 	ID        int32
 	Label     string
+	Secondary string
+	Icon      string
 	Action    string
 	Enabled   bool
+	Checked   bool
+	Header    bool
 	Separator bool
 }
 
@@ -89,6 +106,13 @@ type Tray struct {
 type point struct {
 	X int32
 	Y int32
+}
+
+type gdiplusStartupInput struct {
+	Version                  uint32
+	DebugEventCallback       uintptr
+	SuppressBackgroundThread int32
+	SuppressExternalCodecs   int32
 }
 
 type message struct {
@@ -167,7 +191,18 @@ func runMessageLoop(opts Options, ready chan<- struct {
 	defer runtime.UnlockOSThread()
 
 	instance, _, _ := procGetModuleHandle.Call(0)
-	icon, _, _ := procLoadIcon.Call(0, idiApplication)
+	icon, iconErr := loadEmbeddedTrayIcon()
+	ownedIcon := iconErr == nil && icon != 0
+	if !ownedIcon {
+		fmt.Fprintf(os.Stderr, "qkmount: load embedded tray icon: %v\n", iconErr)
+		icon, _, _ = procLoadIcon.Call(0, idiApplication)
+	}
+	destroyOwnedIcon := func() {
+		if ownedIcon && icon != 0 {
+			procDestroyIcon.Call(icon)
+			ownedIcon = false
+		}
+	}
 	className, _ := syscall.UTF16PtrFromString(fmt.Sprintf("QKMountTray-%d", os.Getpid()))
 	title, _ := syscall.UTF16PtrFromString(opts.Title)
 	wc := windowClassEx{
@@ -179,6 +214,7 @@ func runMessageLoop(opts Options, ready chan<- struct {
 		IconSm:    icon,
 	}
 	if atom, _, callErr := procRegisterClassEx.Call(uintptr(unsafe.Pointer(&wc))); atom == 0 {
+		destroyOwnedIcon()
 		ready <- struct {
 			tray *Tray
 			err  error
@@ -195,6 +231,7 @@ func runMessageLoop(opts Options, ready chan<- struct {
 		0, 0, instance, 0,
 	)
 	if hwnd == 0 {
+		destroyOwnedIcon()
 		ready <- struct {
 			tray *Tray
 			err  error
@@ -216,6 +253,7 @@ func runMessageLoop(opts Options, ready chan<- struct {
 	if ok, _, callErr := procShellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(&t.nid))); ok == 0 {
 		trays.Delete(hwnd)
 		procDestroyWindow.Call(hwnd)
+		destroyOwnedIcon()
 		ready <- struct {
 			tray *Tray
 			err  error
@@ -239,9 +277,67 @@ func runMessageLoop(opts Options, ready chan<- struct {
 	}
 	procShellNotifyIcon.Call(nimDelete, uintptr(unsafe.Pointer(&t.nid)))
 	trays.Delete(hwnd)
+	destroyOwnedIcon()
+}
+
+// loadEmbeddedTrayIcon decodes the exact embedded PNG with the Windows GDI+
+// codec and returns an HICON. The source asset is embedded unchanged.
+func loadEmbeddedTrayIcon() (uintptr, error) {
+	if len(trayPNG) == 0 {
+		return 0, fmt.Errorf("embedded PNG is empty")
+	}
+	input := gdiplusStartupInput{Version: 1}
+	var token uintptr
+	if status, _, _ := procGdiplusStartup.Call(
+		uintptr(unsafe.Pointer(&token)),
+		uintptr(unsafe.Pointer(&input)),
+		0,
+	); status != 0 {
+		return 0, fmt.Errorf("GDI+ startup status %d", status)
+	}
+	defer procGdiplusShutdown.Call(token)
+
+	stream, _, _ := procCreateMemStream.Call(
+		uintptr(unsafe.Pointer(&trayPNG[0])),
+		uintptr(len(trayPNG)),
+	)
+	if stream == 0 {
+		return 0, fmt.Errorf("create PNG memory stream")
+	}
+	defer releaseCOM(stream)
+	runtime.KeepAlive(trayPNG)
+
+	var image uintptr
+	if status, _, _ := procLoadImageStream.Call(stream, uintptr(unsafe.Pointer(&image))); status != 0 || image == 0 {
+		return 0, fmt.Errorf("decode PNG status %d", status)
+	}
+	defer procDisposeImage.Call(image)
+
+	var icon uintptr
+	if status, _, _ := procCreateHICON.Call(image, uintptr(unsafe.Pointer(&icon))); status != 0 || icon == 0 {
+		return 0, fmt.Errorf("create HICON status %d", status)
+	}
+	return icon, nil
+}
+
+func releaseCOM(object uintptr) {
+	if object == 0 {
+		return
+	}
+	vtable := *(*uintptr)(unsafe.Pointer(object))
+	if vtable == 0 {
+		return
+	}
+	release := *(*uintptr)(unsafe.Pointer(vtable + 2*unsafe.Sizeof(uintptr(0))))
+	if release != 0 {
+		syscall.SyscallN(release, object)
+	}
 }
 
 func windowProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+	if result, handled := handleOwnerDrawMenuMessage(msg, lParam); handled {
+		return result
+	}
 	value, ok := trays.Load(hwnd)
 	if ok && msg == trayMessage {
 		t := value.(*Tray)
@@ -264,38 +360,13 @@ func windowProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 }
 
 func (t *Tray) showMenu() {
-	menu, _, _ := procCreatePopupMenu.Call()
-	if menu == 0 {
-		return
-	}
-	defer procDestroyMenu.Call(menu)
-
 	items := t.opts.Items()
 	byID := make(map[int32]Item, len(items))
 	for _, item := range items {
-		if item.Separator {
-			procAppendMenu.Call(menu, mfSeparator, 0, 0)
-			continue
-		}
-		flags := uintptr(mfString)
-		if !item.Enabled {
-			flags |= mfGray
-		}
-		label, _ := syscall.UTF16PtrFromString(item.Label)
-		procAppendMenu.Call(menu, flags, uintptr(uint32(item.ID)), uintptr(unsafe.Pointer(label)))
 		byID[item.ID] = item
 	}
-
-	var cursor point
-	procGetCursorPos.Call(uintptr(unsafe.Pointer(&cursor)))
-	procSetForeground.Call(t.hwnd)
-	selected, _, _ := procTrackPopupMenu.Call(
-		menu,
-		tpmRightButton|tpmReturnCmd,
-		uintptr(cursor.X), uintptr(cursor.Y),
-		0, t.hwnd, 0,
-	)
-	if item, exists := byID[int32(selected)]; exists && item.Action != "" && t.opts.OnAction != nil {
+	selected := showOwnerDrawMenu(t.hwnd, items)
+	if item, exists := byID[selected]; exists && item.Action != "" && t.opts.OnAction != nil {
 		go t.opts.OnAction(item.Action)
 	}
 }

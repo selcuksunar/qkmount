@@ -126,6 +126,7 @@ jobs:
           if ($env:GOARCH -eq 'amd64') { $env:GOAMD64 = 'v1' }
           New-Item -ItemType Directory -Force dist | Out-Null
           go build -trimpath -ldflags "-s -w" -o dist/qkmount.exe ./cmd/qkmount
+          go build -trimpath -ldflags "-s -w -H=windowsgui" -o dist/qkmount-launcher.exe ./cmd/qkmount-launcher
 
       - name: Package
         shell: pwsh
@@ -142,15 +143,37 @@ jobs:
           $name = "qkmount_${version}_windows_${{ matrix.goarch }}"
           $stage = Join-Path stage $name
           New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item dist/qkmount.exe, LICENSE, README.md -Destination $stage
+          Copy-Item dist/qkmount.exe, dist/qkmount-launcher.exe, LICENSE, README.md -Destination $stage
           Compress-Archive -Path $stage -DestinationPath "dist/$name.zip"
           Get-ChildItem dist
+
+      - name: Build per-user Windows setup
+        shell: pwsh
+        env:
+          MANUAL_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = $env:GITHUB_REF_NAME
+          } elseif ($env:MANUAL_TAG) {
+            $version = $env:MANUAL_TAG
+          } else {
+            $version = 'v0.0.0-dev'
+          }
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { throw "Inno Setup compiler not found: $iscc" }
+          $qkmount = (Resolve-Path dist/qkmount.exe).Path
+          $launcher = (Resolve-Path dist/qkmount-launcher.exe).Path
+          $output = (Resolve-Path dist).Path
+          & $iscc "/DAppVersion=$version" "/DMyArch=${{ matrix.goarch }}" "/DQKMountExe=$qkmount" "/DLauncherExe=$launcher" "/O$output" packaging/windows/qkmount.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
 
       - name: Upload binary
         uses: actions/upload-artifact@v7
         with:
           name: qkmount-windows-${{ matrix.goarch }}
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*_setup.exe
           if-no-files-found: error
 
   # ---- Optional target: macOS (never blocks a release) ----------------------
@@ -239,4 +262,3 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --generate-notes
-
