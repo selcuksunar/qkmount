@@ -43,6 +43,9 @@ type inst struct {
 	message  string
 	pid      int
 	restarts int
+	// failures counts unexpected exits since the mount last stayed up for
+	// stableMountReset; it drives the restart backoff.
+	failures int
 	since    time.Time
 	stopped  bool
 	logPath  string
@@ -239,6 +242,11 @@ func (m *Manager) watch(it *inst, logf io.Closer, done chan struct{}) {
 	}
 	m.mu.Lock()
 	stopped := it.stopped
+	if it.status == StatusMounted && time.Since(it.since) >= stableMountReset {
+		// The mount worked for a while before it dropped: start the
+		// backoff over instead of carrying old failures forward.
+		it.failures = 0
+	}
 	it.pid = 0
 	it.control = nil
 	m.mu.Unlock()
@@ -266,12 +274,19 @@ func (m *Manager) watch(it *inst, logf io.Closer, done chan struct{}) {
 	if !auto {
 		return
 	}
-	// Re-mount with capped exponential backoff.
-	for attempt := 0; ; attempt++ {
-		delay := time.Duration(1<<min(attempt, 6)) * time.Second
-		if delay > 60*time.Second {
-			delay = 60 * time.Second
+	// Re-mount with capped exponential backoff. The failure count lives on
+	// the instance rather than in this loop: a successful spawn starts a new
+	// watch goroutine, so a loop-local counter restarted at a 1s delay every
+	// time a child started and then failed again, retrying forever at ~1/s.
+	for {
+		m.mu.Lock()
+		if it.stopped {
+			m.mu.Unlock()
+			return
 		}
+		delay := restartDelay(it.failures)
+		it.failures++
+		m.mu.Unlock()
 		time.Sleep(delay)
 		m.mu.Lock()
 		if it.stopped {
@@ -287,6 +302,26 @@ func (m *Manager) watch(it *inst, logf io.Closer, done chan struct{}) {
 			return
 		}
 	}
+}
+
+const (
+	maxRestartDelay = 60 * time.Second
+	// stableMountReset is how long a mount must stay up before a later drop
+	// restarts the backoff from the shortest delay.
+	stableMountReset = time.Minute
+)
+
+// restartDelay is the wait before restart number failures+1: 1s, 2s, 4s,
+// ... capped at maxRestartDelay.
+func restartDelay(failures int) time.Duration {
+	if failures < 0 {
+		failures = 0
+	}
+	delay := time.Second << min(failures, 6)
+	if delay > maxRestartDelay {
+		delay = maxRestartDelay
+	}
+	return delay
 }
 
 func (m *Manager) fail(it *inst, msg string) {
