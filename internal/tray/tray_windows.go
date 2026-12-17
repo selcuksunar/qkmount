@@ -44,6 +44,7 @@ var (
 	gdiplus              = syscall.NewLazyDLL("gdiplus.dll")
 	shlwapi              = syscall.NewLazyDLL("shlwapi.dll")
 	uxtheme              = syscall.NewLazyDLL("uxtheme.dll")
+	dwmapi               = syscall.NewLazyDLL("dwmapi.dll")
 	procRegisterClassEx  = user32.NewProc("RegisterClassExW")
 	procCreateWindowEx   = user32.NewProc("CreateWindowExW")
 	procDefWindowProc    = user32.NewProc("DefWindowProcW")
@@ -61,6 +62,7 @@ var (
 	procDestroyMenu      = user32.NewProc("DestroyMenu")
 	procGetCursorPos     = user32.NewProc("GetCursorPos")
 	procSetForeground    = user32.NewProc("SetForegroundWindow")
+	procGetSystemMetrics = user32.NewProc("GetSystemMetrics")
 	procShellNotifyIcon  = shell32.NewProc("Shell_NotifyIconW")
 	procGetModuleHandle  = kernel32.NewProc("GetModuleHandleW")
 	procGdiplusStartup   = gdiplus.NewProc("GdiplusStartup")
@@ -68,6 +70,11 @@ var (
 	procLoadImageStream  = gdiplus.NewProc("GdipLoadImageFromStream")
 	procCreateHICON      = gdiplus.NewProc("GdipCreateHICONFromBitmap")
 	procDisposeImage     = gdiplus.NewProc("GdipDisposeImage")
+	procCreateBitmap           = gdiplus.NewProc("GdipCreateBitmapFromScan0")
+	procGetImageGraphics        = gdiplus.NewProc("GdipGetImageGraphicsContext")
+	procSetInterpolationMode    = gdiplus.NewProc("GdipSetInterpolationMode")
+	procDrawImageRect           = gdiplus.NewProc("GdipDrawImageRectI")
+	procDeleteGraphics          = gdiplus.NewProc("GdipDeleteGraphics")
 	procCreateMemStream  = shlwapi.NewProc("SHCreateMemStream")
 	procSetWindowTheme   = uxtheme.NewProc("SetWindowTheme")
 	// Undocumented ordinal exports (Windows 10 1903+) that opt a window's
@@ -77,6 +84,7 @@ var (
 	// use since they don't exist on older Windows 10 builds.
 	procSetPreferredAppMode = uxtheme.NewProc("#135")
 	procFlushMenuThemes     = uxtheme.NewProc("#136")
+	procDwmSetWindowAttribute = dwmapi.NewProc("DwmSetWindowAttribute")
 
 	windowCallback = syscall.NewCallback(windowProc)
 	trays          sync.Map // map[uintptr]*Tray, keyed by HWND
@@ -324,11 +332,63 @@ func loadEmbeddedTrayIcon() (uintptr, error) {
 	}
 	defer procDisposeImage.Call(image)
 
+	// Scale to the system's actual small-icon size ourselves: creating the
+	// HICON straight from the embedded PNG's own (much larger) pixel size
+	// leaves Windows to shrink it for the tray, which visibly thins it out
+	// next to other apps' icons that are pre-rendered at this exact size.
+	size := smallIconSize()
+	scaled, err := scaleGdiplusImage(image, size)
+	if err != nil {
+		scaled = image // fall back to the unscaled source rather than failing outright
+	} else {
+		defer procDisposeImage.Call(scaled)
+	}
+
 	var icon uintptr
-	if status, _, _ := procCreateHICON.Call(image, uintptr(unsafe.Pointer(&icon))); status != 0 || icon == 0 {
+	if status, _, _ := procCreateHICON.Call(scaled, uintptr(unsafe.Pointer(&icon))); status != 0 || icon == 0 {
 		return 0, fmt.Errorf("create HICON status %d", status)
 	}
 	return icon, nil
+}
+
+// smallIconSize returns the pixel size Windows actually uses for a
+// notification-area icon on this system (DPI-aware).
+func smallIconSize() int32 {
+	const smCxSmIcon = 49
+	if v, _, _ := procGetSystemMetrics.Call(smCxSmIcon); v > 0 {
+		return int32(v)
+	}
+	return 16
+}
+
+// scaleGdiplusImage draws src into a new square ARGB bitmap of size x size,
+// so the result is sized exactly, not left to whatever downscaling Windows
+// applies when consuming an oversized icon.
+func scaleGdiplusImage(src uintptr, size int32) (uintptr, error) {
+	const pixelFormat32bppARGB = 0x26200A
+	const interpolationModeHighQualityBicubic = 7
+
+	var bitmap uintptr
+	if status, _, _ := procCreateBitmap.Call(
+		uintptr(size), uintptr(size), 0, uintptr(pixelFormat32bppARGB), 0,
+		uintptr(unsafe.Pointer(&bitmap)),
+	); status != 0 || bitmap == 0 {
+		return 0, fmt.Errorf("create scaled bitmap status %d", status)
+	}
+
+	var graphics uintptr
+	if status, _, _ := procGetImageGraphics.Call(bitmap, uintptr(unsafe.Pointer(&graphics))); status != 0 || graphics == 0 {
+		procDisposeImage.Call(bitmap)
+		return 0, fmt.Errorf("get graphics context status %d", status)
+	}
+	defer procDeleteGraphics.Call(graphics)
+
+	procSetInterpolationMode.Call(graphics, interpolationModeHighQualityBicubic)
+	if status, _, _ := procDrawImageRect.Call(graphics, src, 0, 0, uintptr(size), uintptr(size)); status != 0 {
+		procDisposeImage.Call(bitmap)
+		return 0, fmt.Errorf("draw scaled image status %d", status)
+	}
+	return bitmap, nil
 }
 
 func releaseCOM(object uintptr) {
@@ -350,22 +410,39 @@ func releaseCOM(object uintptr) {
 // colors instead of showing a light frame in dark mode. Safe to call
 // repeatedly (e.g. before every menu popup) since the system theme can
 // change while QKMount is running.
+// dwmwaUseImmersiveDarkMode is DWMWA_USE_IMMERSIVE_DARK_MODE. Windows 11 and
+// later Windows 10 builds (20H1+) use attribute 20; earlier Windows 10
+// builds that already supported the undocumented dark title bar used 19.
+const (
+	dwmwaUseImmersiveDarkMode    = 20
+	dwmwaUseImmersiveDarkModeOld = 19
+)
+
 func applyMenuDarkMode(hwnd uintptr) {
 	if highContrastEnabled() {
 		return
 	}
+	dark := systemUsesDarkApps()
 	if err := procSetPreferredAppMode.Find(); err == nil {
 		procSetPreferredAppMode.Call(1) // AllowDark
 	}
 	theme := "Explorer"
-	if systemUsesDarkApps() {
+	if dark {
 		theme = "DarkMode_Explorer"
 	}
-	themePtr, err := syscall.UTF16PtrFromString(theme)
-	if err != nil {
-		return
+	if themePtr, err := syscall.UTF16PtrFromString(theme); err == nil {
+		procSetWindowTheme.Call(hwnd, uintptr(unsafe.Pointer(themePtr)), 0)
 	}
-	procSetWindowTheme.Call(hwnd, uintptr(unsafe.Pointer(themePtr)), 0)
+	// SetWindowTheme alone leaves the popup menu's own non-client border and
+	// shadow light; DWMWA_USE_IMMERSIVE_DARK_MODE on the menu's owner window
+	// is what actually darkens that frame.
+	value := int32(0)
+	if dark {
+		value = 1
+	}
+	if r1, _, _ := procDwmSetWindowAttribute.Call(hwnd, dwmwaUseImmersiveDarkMode, uintptr(unsafe.Pointer(&value)), unsafe.Sizeof(value)); r1 != 0 {
+		procDwmSetWindowAttribute.Call(hwnd, dwmwaUseImmersiveDarkModeOld, uintptr(unsafe.Pointer(&value)), unsafe.Sizeof(value))
+	}
 	if err := procFlushMenuThemes.Find(); err == nil {
 		procFlushMenuThemes.Call()
 	}
