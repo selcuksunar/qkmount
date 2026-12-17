@@ -96,6 +96,7 @@ type menuPalette struct {
 }
 
 func showOwnerDrawMenu(hwnd uintptr, items []Item) int32 {
+	applyMenuDarkMode(hwnd)
 	menu, _, _ := procCreatePopupMenu.Call()
 	if menu == 0 {
 		return 0
@@ -137,14 +138,14 @@ func handleOwnerDrawMenuMessage(msg uint32, lParam uintptr) (uintptr, bool) {
 			return 0, false
 		}
 		entry := (*menuEntry)(unsafe.Pointer(mis.ItemData))
-		mis.ItemWidth = uint32(scaleForDPI(330, entry.DPI))
+		mis.ItemWidth = uint32(scaleForDPI(288, entry.DPI))
 		switch {
 		case entry.Item.Separator:
-			mis.ItemHeight = uint32(scaleForDPI(9, entry.DPI))
+			mis.ItemHeight = uint32(scaleForDPI(7, entry.DPI))
 		case entry.Item.Header:
-			mis.ItemHeight = uint32(scaleForDPI(29, entry.DPI))
+			mis.ItemHeight = uint32(scaleForDPI(24, entry.DPI))
 		default:
-			mis.ItemHeight = uint32(scaleForDPI(38, entry.DPI))
+			mis.ItemHeight = uint32(scaleForDPI(32, entry.DPI))
 		}
 		return 1, true
 	case wmDrawItem:
@@ -165,7 +166,7 @@ func drawMenuEntry(dis *drawItemStruct, entry *menuEntry) {
 	if item.Separator {
 		fill(dis.HDC, &dis.Rect, palette.Background)
 		y := (dis.Rect.Top + dis.Rect.Bottom) / 2
-		drawLine(dis.HDC, dis.Rect.Left+scaleForDPI(12, entry.DPI), y, dis.Rect.Right-scaleForDPI(12, entry.DPI), y, palette.Divider)
+		drawLine(dis.HDC, dis.Rect.Left+scaleForDPI(10, entry.DPI), y, dis.Rect.Right-scaleForDPI(10, entry.DPI), y, palette.Divider)
 		return
 	}
 	selected := dis.ItemState&odsSelected != 0 && item.Enabled && !item.Header
@@ -181,7 +182,7 @@ func drawMenuEntry(dis *drawItemStruct, entry *menuEntry) {
 	font, _, _ := procGetStockObject.Call(defaultGUIFont)
 	procSelectObject.Call(dis.HDC, font)
 
-	pad := scaleForDPI(12, entry.DPI)
+	pad := scaleForDPI(10, entry.DPI)
 	if item.Header {
 		left := rect{dis.Rect.Left + pad, dis.Rect.Top, dis.Rect.Right - pad, dis.Rect.Bottom}
 		drawLabel(dis.HDC, item.Label, &left, palette.Secondary, dtSingleLine|dtVCenter|dtNoPrefix|dtEndEllipsis)
@@ -191,7 +192,7 @@ func drawMenuEntry(dis *drawItemStruct, entry *menuEntry) {
 		}
 		return
 	}
-	iconSize := scaleForDPI(18, entry.DPI)
+	iconSize := scaleForDPI(16, entry.DPI)
 	iconRect := rect{
 		Left:   dis.Rect.Left + pad,
 		Top:    dis.Rect.Top + (dis.Rect.Bottom-dis.Rect.Top-iconSize)/2,
@@ -199,11 +200,11 @@ func drawMenuEntry(dis *drawItemStruct, entry *menuEntry) {
 		Bottom: dis.Rect.Top + (dis.Rect.Bottom-dis.Rect.Top+iconSize)/2,
 	}
 	drawMenuIcon(dis.HDC, item.Icon, iconRect, item.Checked, palette, selected)
-	textLeft := iconRect.Right + scaleForDPI(11, entry.DPI)
+	textLeft := iconRect.Right + scaleForDPI(9, entry.DPI)
 	labelRect := rect{textLeft, dis.Rect.Top, dis.Rect.Right - pad, dis.Rect.Bottom}
 	secondaryRect := labelRect
 	if item.Secondary != "" {
-		labelRect.Right -= scaleForDPI(118, entry.DPI)
+		labelRect.Right -= scaleForDPI(92, entry.DPI)
 	}
 	secondaryColor := palette.Secondary
 	if selected {
@@ -215,50 +216,103 @@ func drawMenuEntry(dis *drawItemStruct, entry *menuEntry) {
 	}
 }
 
+// drawMenuIcon draws a small glyph for one menu row. All geometry is derived
+// from r's own width/height (already DPI-scaled by the caller) rather than
+// fixed pixel offsets, so icons stay proportional at any display scale.
 func drawMenuIcon(hdc uintptr, kind string, r rect, checked bool, p menuPalette, selected bool) {
+	w := r.Right - r.Left
+	h := r.Bottom - r.Top
 	color := p.Secondary
 	if selected {
 		color = p.SelectedText
 	}
-	background := p.Background
+	bg := p.Background
 	if selected {
-		background = p.Selected
+		bg = p.Selected
 	}
-	setPenBrush(hdc, color, background)
 	switch kind {
 	case "open":
-		procRoundRect.Call(hdc, uintptr(r.Left), uintptr(r.Top+2), uintptr(r.Right), uintptr(r.Bottom-1), 3, 3)
-		drawLine(hdc, r.Left+3, r.Top+6, r.Right-3, r.Top+6, color)
+		// A window glyph (frame + title bar) for "open the app".
+		setPenBrush(hdc, color, bg)
+		procRoundRect.Call(hdc, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right), uintptr(r.Bottom), uintptr(w/3), uintptr(w/3))
+		setPenBrush(hdc, color, color)
+		procRectangle.Call(hdc, uintptr(r.Left+1), uintptr(r.Top+1), uintptr(r.Right-1), uintptr(r.Top+h*3/8))
+
 	case "drive-mounted", "drive-mounting", "drive-error", "drive-off":
+		// Shape, not just color, carries the state so it reads at a glance:
+		// a solid disc is mounted, a plain ring is stopped, a ring with an
+		// inner dot is connecting, and a solid disc with a mark is an error.
 		state := p.Secondary
-		if kind == "drive-mounted" {
+		switch kind {
+		case "drive-mounted":
 			state = p.Success
-		} else if kind == "drive-mounting" {
+		case "drive-mounting":
 			state = p.Warning
-		} else if kind == "drive-error" {
+		case "drive-error":
 			state = p.Error
 		}
-		procRoundRect.Call(hdc, uintptr(r.Left), uintptr(r.Top+4), uintptr(r.Right), uintptr(r.Bottom-2), 4, 4)
-		setPenBrush(hdc, state, state)
-		procEllipse.Call(hdc, uintptr(r.Right-6), uintptr(r.Bottom-7), uintptr(r.Right-2), uintptr(r.Bottom-3))
-	case "startup":
-		gap := int32(2)
-		midX, midY := (r.Left+r.Right)/2, (r.Top+r.Bottom)/2
-		setPenBrush(hdc, color, color)
-		procRectangle.Call(hdc, uintptr(r.Left), uintptr(r.Top), uintptr(midX-gap/2), uintptr(midY-gap/2))
-		procRectangle.Call(hdc, uintptr(midX+gap/2), uintptr(r.Top), uintptr(r.Right), uintptr(midY-gap/2))
-		procRectangle.Call(hdc, uintptr(r.Left), uintptr(midY+gap/2), uintptr(midX-gap/2), uintptr(r.Bottom))
-		procRectangle.Call(hdc, uintptr(midX+gap/2), uintptr(midY+gap/2), uintptr(r.Right), uintptr(r.Bottom))
-		if checked {
-			drawLine(hdc, r.Left+2, r.Bottom-5, r.Left+7, r.Bottom-1, p.Success)
-			drawLine(hdc, r.Left+7, r.Bottom-1, r.Right+2, r.Top-3, p.Success)
+		switch kind {
+		case "drive-off":
+			setPenBrush(hdc, state, bg)
+			procEllipse.Call(hdc, uintptr(r.Left+1), uintptr(r.Top+1), uintptr(r.Right-1), uintptr(r.Bottom-1))
+		case "drive-mounting":
+			setPenBrush(hdc, state, bg)
+			procEllipse.Call(hdc, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right), uintptr(r.Bottom))
+			inset := w / 4
+			setPenBrush(hdc, state, state)
+			procEllipse.Call(hdc, uintptr(r.Left+inset), uintptr(r.Top+inset), uintptr(r.Right-inset), uintptr(r.Bottom-inset))
+		case "drive-error":
+			setPenBrush(hdc, state, state)
+			procEllipse.Call(hdc, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right), uintptr(r.Bottom))
+			mark := rgb(255, 255, 255)
+			inset := w/4 + 1
+			drawLine(hdc, r.Left+inset, r.Top+inset, r.Right-inset, r.Bottom-inset, mark)
+			drawLine(hdc, r.Right-inset, r.Top+inset, r.Left+inset, r.Bottom-inset, mark)
+		default: // drive-mounted
+			setPenBrush(hdc, state, state)
+			procEllipse.Call(hdc, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right), uintptr(r.Bottom))
 		}
+
+	case "startup":
+		// A toggle switch: a filled pill with the knob on the right when on,
+		// an outlined pill with the knob on the left when off.
+		pillTop := r.Top + h/4
+		pillBottom := r.Bottom - h/4
+		knob := pillBottom - pillTop
+		radius := uintptr(knob)
+		if checked {
+			setPenBrush(hdc, p.Success, p.Success)
+			procRoundRect.Call(hdc, uintptr(r.Left), uintptr(pillTop), uintptr(r.Right), uintptr(pillBottom), radius, radius)
+			setPenBrush(hdc, p.Background, p.Background)
+			procEllipse.Call(hdc, uintptr(r.Right-knob), uintptr(pillTop), uintptr(r.Right), uintptr(pillBottom))
+		} else {
+			setPenBrush(hdc, color, bg)
+			procRoundRect.Call(hdc, uintptr(r.Left), uintptr(pillTop), uintptr(r.Right), uintptr(pillBottom), radius, radius)
+			setPenBrush(hdc, color, color)
+			procEllipse.Call(hdc, uintptr(r.Left), uintptr(pillTop), uintptr(r.Left+knob), uintptr(pillBottom))
+		}
+
 	case "logs":
-		procRectangle.Call(hdc, uintptr(r.Left), uintptr(r.Top+4), uintptr(r.Right), uintptr(r.Bottom-1))
-		drawLine(hdc, r.Left+2, r.Top+8, r.Right-2, r.Top+8, color)
+		// A document glyph with a couple of text lines.
+		setPenBrush(hdc, color, bg)
+		procRoundRect.Call(hdc, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right), uintptr(r.Bottom), 2, 2)
+		for i := int32(1); i <= 2; i++ {
+			y := r.Top + h*i/3
+			drawLine(hdc, r.Left+w/5, y, r.Right-w/5, y, color)
+		}
+
 	case "quit":
-		procEllipse.Call(hdc, uintptr(r.Left+2), uintptr(r.Top+3), uintptr(r.Right-2), uintptr(r.Bottom-1))
-		drawLine(hdc, (r.Left+r.Right)/2, r.Top, (r.Left+r.Right)/2, r.Top+8, color)
+		// A power glyph: a ring with a gap at the top and a stem through it.
+		setPenBrush(hdc, color, bg)
+		procEllipse.Call(hdc, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right), uintptr(r.Bottom))
+		midX := (r.Left + r.Right) / 2
+		notchHalf := w / 6
+		if notchHalf < 1 {
+			notchHalf = 1
+		}
+		setPenBrush(hdc, bg, bg)
+		procRectangle.Call(hdc, uintptr(midX-notchHalf), uintptr(r.Top), uintptr(midX+notchHalf), uintptr(r.Top+h/3))
+		drawLine(hdc, midX, r.Top-1, midX, r.Top+h/2, color)
 	}
 }
 

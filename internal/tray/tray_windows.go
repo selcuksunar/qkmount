@@ -43,6 +43,7 @@ var (
 	kernel32             = syscall.NewLazyDLL("kernel32.dll")
 	gdiplus              = syscall.NewLazyDLL("gdiplus.dll")
 	shlwapi              = syscall.NewLazyDLL("shlwapi.dll")
+	uxtheme              = syscall.NewLazyDLL("uxtheme.dll")
 	procRegisterClassEx  = user32.NewProc("RegisterClassExW")
 	procCreateWindowEx   = user32.NewProc("CreateWindowExW")
 	procDefWindowProc    = user32.NewProc("DefWindowProcW")
@@ -68,6 +69,14 @@ var (
 	procCreateHICON      = gdiplus.NewProc("GdipCreateHICONFromBitmap")
 	procDisposeImage     = gdiplus.NewProc("GdipDisposeImage")
 	procCreateMemStream  = shlwapi.NewProc("SHCreateMemStream")
+	procSetWindowTheme   = uxtheme.NewProc("SetWindowTheme")
+	// Undocumented ordinal exports (Windows 10 1903+) that opt a window's
+	// native-drawn chrome — here, the popup menu's border/shadow — into dark
+	// mode so it matches the owner-drawn dark item background instead of
+	// showing a light frame around it. Both are guarded with Find() before
+	// use since they don't exist on older Windows 10 builds.
+	procSetPreferredAppMode = uxtheme.NewProc("#135")
+	procFlushMenuThemes     = uxtheme.NewProc("#136")
 
 	windowCallback = syscall.NewCallback(windowProc)
 	trays          sync.Map // map[uintptr]*Tray, keyed by HWND
@@ -239,6 +248,8 @@ func runMessageLoop(opts Options, ready chan<- struct {
 		return
 	}
 
+	applyMenuDarkMode(hwnd)
+
 	t := &Tray{hwnd: hwnd, opts: opts}
 	t.nid = notifyIconData{
 		CbSize:          uint32(unsafe.Sizeof(notifyIconData{})),
@@ -331,6 +342,32 @@ func releaseCOM(object uintptr) {
 	release := *(*uintptr)(unsafe.Pointer(vtable + 2*unsafe.Sizeof(uintptr(0))))
 	if release != 0 {
 		syscall.SyscallN(release, object)
+	}
+}
+
+// applyMenuDarkMode opts the given window's native-drawn chrome into dark
+// mode so the popup menu's own border/shadow matches the owner-drawn item
+// colors instead of showing a light frame in dark mode. Safe to call
+// repeatedly (e.g. before every menu popup) since the system theme can
+// change while QKMount is running.
+func applyMenuDarkMode(hwnd uintptr) {
+	if highContrastEnabled() {
+		return
+	}
+	if err := procSetPreferredAppMode.Find(); err == nil {
+		procSetPreferredAppMode.Call(1) // AllowDark
+	}
+	theme := "Explorer"
+	if systemUsesDarkApps() {
+		theme = "DarkMode_Explorer"
+	}
+	themePtr, err := syscall.UTF16PtrFromString(theme)
+	if err != nil {
+		return
+	}
+	procSetWindowTheme.Call(hwnd, uintptr(unsafe.Pointer(themePtr)), 0)
+	if err := procFlushMenuThemes.Find(); err == nil {
+		procFlushMenuThemes.Call()
 	}
 }
 

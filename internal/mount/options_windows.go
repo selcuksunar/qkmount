@@ -10,8 +10,6 @@ func MountOptions(name string, readOnly bool) []string {
 	volumeName := strings.NewReplacer(",", "_", ":", "_").Replace(strings.TrimSpace(name))
 	if volumeName == "" {
 		volumeName = "QKMount"
-	} else {
-		volumeName = "QKMount - " + volumeName
 	}
 	opts := []string{"volname=" + volumeName, "FileSystemName=QKMount"}
 	if readOnly {
