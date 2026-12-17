@@ -29,6 +29,8 @@ const (
 	dcPen            = 19
 	spiGetHighContrast = 0x0042
 	hcfHighContrastOn  = 0x00000001
+	mimBackground      = 0x00000002
+	mimApplyToSubmenus = 0x80000000
 )
 
 var (
@@ -51,7 +53,19 @@ var (
 	procEllipse            = gdi32.NewProc("Ellipse")
 	procMoveTo             = gdi32.NewProc("MoveToEx")
 	procLineTo             = gdi32.NewProc("LineTo")
+	procSetMenuInfo        = user32.NewProc("SetMenuInfo")
 )
+
+// menuInfo mirrors MENUINFO (winuser.h).
+type menuInfo struct {
+	Size          uint32
+	Mask          uint32
+	Style         uint32
+	MaxHeight     uint32
+	BackBrush     uintptr
+	ContextHelpID uint32
+	MenuData      uintptr
+}
 
 type menuEntry struct {
 	Item Item
@@ -101,7 +115,27 @@ func showOwnerDrawMenu(hwnd uintptr, items []Item) int32 {
 	if menu == 0 {
 		return 0
 	}
-	defer procDestroyMenu.Call(menu)
+	// The menu's own background (the margin around the owner-drawn rows) is
+	// painted with MENUINFO.hbrBack; without it Windows uses the light
+	// default menu color, which shows as a light band around the rows.
+	var backBrush uintptr
+	if !highContrastEnabled() {
+		backBrush, _, _ = procCreateSolidBrush.Call(uintptr(currentMenuPalette().Background))
+		if backBrush != 0 {
+			info := menuInfo{
+				Size:      uint32(unsafe.Sizeof(menuInfo{})),
+				Mask:      mimBackground | mimApplyToSubmenus,
+				BackBrush: backBrush,
+			}
+			procSetMenuInfo.Call(menu, uintptr(unsafe.Pointer(&info)))
+		}
+	}
+	defer func() {
+		procDestroyMenu.Call(menu)
+		if backBrush != 0 {
+			procDeleteObject.Call(backBrush)
+		}
+	}()
 
 	dpi := uint32(96)
 	if value, _, _ := procGetDPIForWindow.Call(hwnd); value != 0 {

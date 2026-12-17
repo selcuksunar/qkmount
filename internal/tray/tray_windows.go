@@ -72,6 +72,20 @@ var (
 	procGetClassName        = user32.NewProc("GetClassNameW")
 	procGetCurrentThreadId  = kernel32.NewProc("GetCurrentThreadId")
 	cbtHookCallback         = syscall.NewCallback(cbtHookProc)
+	procSetWindowLongPtr    = user32.NewProc("SetWindowLongPtrW")
+	procSetWindowLong       = user32.NewProc("SetWindowLongW")
+	procCallWindowProc      = user32.NewProc("CallWindowProcW")
+	procGetWindowDC         = user32.NewProc("GetWindowDC")
+	procReleaseDC           = user32.NewProc("ReleaseDC")
+	procGetWindowRect       = user32.NewProc("GetWindowRect")
+	procGetClientRect       = user32.NewProc("GetClientRect")
+	procClientToScreen      = user32.NewProc("ClientToScreen")
+	procExcludeClipRect     = gdi32.NewProc("ExcludeClipRect")
+	procSaveDC              = gdi32.NewProc("SaveDC")
+	procRestoreDC           = gdi32.NewProc("RestoreDC")
+	menuFrameCallback       = syscall.NewCallback(menuFrameProc)
+	menuFrameMu             sync.Mutex
+	menuFrameProcs          = map[uintptr]uintptr{}
 	procShellNotifyIcon  = shell32.NewProc("Shell_NotifyIconW")
 	procGetModuleHandle  = kernel32.NewProc("GetModuleHandleW")
 	procGdiplusStartup   = gdiplus.NewProc("GdiplusStartup")
@@ -480,6 +494,98 @@ func darkenPopupWindow(hwnd uintptr) {
 	}
 	if themePtr, err := syscall.UTF16PtrFromString(theme); err == nil {
 		procSetWindowTheme.Call(hwnd, uintptr(unsafe.Pointer(themePtr)), 0)
+	}
+	if !dark {
+		return
+	}
+	// The uxtheme calls above do not change the menu window's non-client
+	// strip: Windows 10 always paints it light grey in WM_NCPAINT. Subclass
+	// the #32768 window and repaint that strip ourselves after the system
+	// has drawn it (the same approach used by capri-syn's owner-drawn tray
+	// menu). On Windows 11 DWM draws the outer border, so set its color too;
+	// that attribute is not supported on Windows 10 and the error is ignored.
+	subclassPopupFrame(hwnd)
+	border := menuFrameColor
+	procDwmSetWindowAttribute.Call(hwnd, dwmwaBorderColor, uintptr(unsafe.Pointer(&border)), unsafe.Sizeof(border))
+}
+
+const (
+	wmNCDestroy      = 0x0082
+	wmNCPaint        = 0x0085
+	wmPrint          = 0x0317
+	prfNonClient     = 0x00000002
+	gwlpWndProc      = ^uintptr(3) // GWLP_WNDPROC (-4)
+	dwmwaBorderColor = 34
+)
+
+// menuFrameColor is the 1px outline Windows itself uses around dark menus.
+var menuFrameColor = rgb(62, 62, 62)
+
+func subclassPopupFrame(hwnd uintptr) {
+	set := procSetWindowLongPtr
+	if set.Find() != nil {
+		set = procSetWindowLong // 32-bit user32 has no SetWindowLongPtrW export
+	}
+	old, _, _ := set.Call(hwnd, gwlpWndProc, menuFrameCallback)
+	if old == 0 {
+		return
+	}
+	menuFrameMu.Lock()
+	menuFrameProcs[hwnd] = old
+	menuFrameMu.Unlock()
+}
+
+func menuFrameProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+	menuFrameMu.Lock()
+	old := menuFrameProcs[hwnd]
+	if msg == wmNCDestroy {
+		delete(menuFrameProcs, hwnd)
+	}
+	menuFrameMu.Unlock()
+	if old == 0 {
+		ret, _, _ := procDefWindowProc.Call(hwnd, uintptr(msg), wParam, lParam)
+		return ret
+	}
+	// Let the system draw first, then paint over its light frame.
+	ret, _, _ := procCallWindowProc.Call(old, hwnd, uintptr(msg), wParam, lParam)
+	switch msg {
+	case wmNCPaint:
+		if dc, _, _ := procGetWindowDC.Call(hwnd); dc != 0 {
+			paintPopupFrame(hwnd, dc)
+			procReleaseDC.Call(hwnd, dc)
+		}
+	case wmPrint:
+		// The menu's open animation renders through WM_PRINT.
+		if lParam&prfNonClient != 0 && wParam != 0 {
+			paintPopupFrame(hwnd, wParam)
+		}
+	}
+	return ret
+}
+
+// paintPopupFrame fills the menu window's non-client strip with the menu
+// background and draws a 1px outline, leaving the client area (the
+// owner-drawn rows) untouched.
+func paintPopupFrame(hwnd, dc uintptr) {
+	var window, client rect
+	var origin point
+	if r, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&window))); r == 0 {
+		return
+	}
+	if r, _, _ := procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&client))); r == 0 {
+		return
+	}
+	procClientToScreen.Call(hwnd, uintptr(unsafe.Pointer(&origin)))
+	saved, _, _ := procSaveDC.Call(dc)
+	cx := origin.X - window.Left
+	cy := origin.Y - window.Top
+	procExcludeClipRect.Call(dc, uintptr(cx), uintptr(cy), uintptr(cx+client.Right), uintptr(cy+client.Bottom))
+	full := rect{0, 0, window.Right - window.Left, window.Bottom - window.Top}
+	fill(dc, &full, menuFrameColor)
+	inner := rect{1, 1, full.Right - 1, full.Bottom - 1}
+	fill(dc, &inner, currentMenuPalette().Background)
+	if saved != 0 {
+		procRestoreDC.Call(dc, saved)
 	}
 }
 
