@@ -32,6 +32,9 @@ const (
 	tpmRightButton = 0x0002
 	tpmReturnCmd    = 0x0100
 	idiApplication = 32512
+	whCBT          = 5
+	hcbtCreateWnd  = 3
+	popupMenuClass = "#32768"
 )
 
 //go:embed assets/qkmount-tray.png
@@ -63,6 +66,12 @@ var (
 	procGetCursorPos     = user32.NewProc("GetCursorPos")
 	procSetForeground    = user32.NewProc("SetForegroundWindow")
 	procGetSystemMetrics = user32.NewProc("GetSystemMetrics")
+	procSetWindowsHookEx    = user32.NewProc("SetWindowsHookExW")
+	procCallNextHookEx      = user32.NewProc("CallNextHookEx")
+	procUnhookWindowsHookEx = user32.NewProc("UnhookWindowsHookEx")
+	procGetClassName        = user32.NewProc("GetClassNameW")
+	procGetCurrentThreadId  = kernel32.NewProc("GetCurrentThreadId")
+	cbtHookCallback         = syscall.NewCallback(cbtHookProc)
 	procShellNotifyIcon  = shell32.NewProc("Shell_NotifyIconW")
 	procGetModuleHandle  = kernel32.NewProc("GetModuleHandleW")
 	procGdiplusStartup   = gdiplus.NewProc("GdiplusStartup")
@@ -419,6 +428,60 @@ const (
 	dwmwaUseImmersiveDarkMode    = 20
 	dwmwaUseImmersiveDarkModeOld = 19
 )
+
+// withDarkPopupHook installs a thread-local WH_CBT hook for the duration of
+// fn (which must call TrackPopupMenu). TrackPopupMenu's frame is drawn in a
+// separate system-owned window of class "#32768" — not the owner HWND we
+// control — so AllowDarkModeForWindow on the owner alone never reaches it.
+// The hook intercepts that window's creation and darkens it directly.
+func withDarkPopupHook(fn func()) {
+	if highContrastEnabled() {
+		fn()
+		return
+	}
+	tid, _, _ := procGetCurrentThreadId.Call()
+	hook, _, _ := procSetWindowsHookEx.Call(whCBT, cbtHookCallback, 0, tid)
+	defer func() {
+		if hook != 0 {
+			procUnhookWindowsHookEx.Call(hook)
+		}
+	}()
+	fn()
+}
+
+func cbtHookProc(nCode int32, wParam, lParam uintptr) uintptr {
+	if nCode == hcbtCreateWnd {
+		var class [16]uint16
+		if n, _, _ := procGetClassName.Call(wParam, uintptr(unsafe.Pointer(&class[0])), uintptr(len(class))); n > 0 {
+			if syscall.UTF16ToString(class[:n]) == popupMenuClass {
+				darkenPopupWindow(wParam)
+			}
+		}
+	}
+	ret, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
+	return ret
+}
+
+// darkenPopupWindow opts the system's own TrackPopupMenu frame window into
+// dark mode. See withDarkPopupHook for why this targets that window instead
+// of our owner window.
+func darkenPopupWindow(hwnd uintptr) {
+	dark := systemUsesDarkApps()
+	if err := procAllowDarkModeForWindow.Find(); err == nil {
+		darkArg := uintptr(0)
+		if dark {
+			darkArg = 1
+		}
+		procAllowDarkModeForWindow.Call(hwnd, darkArg)
+	}
+	theme := "Explorer"
+	if dark {
+		theme = "DarkMode_Explorer"
+	}
+	if themePtr, err := syscall.UTF16PtrFromString(theme); err == nil {
+		procSetWindowTheme.Call(hwnd, uintptr(unsafe.Pointer(themePtr)), 0)
+	}
+}
 
 func applyMenuDarkMode(hwnd uintptr) {
 	if highContrastEnabled() {

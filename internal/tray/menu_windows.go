@@ -120,12 +120,15 @@ func showOwnerDrawMenu(hwnd uintptr, items []Item) int32 {
 	var cursor point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&cursor)))
 	procSetForeground.Call(hwnd)
-	selected, _, _ := procTrackPopupMenu.Call(
-		menu,
-		tpmRightButton|tpmReturnCmd,
-		uintptr(cursor.X), uintptr(cursor.Y),
-		0, hwnd, 0,
-	)
+	var selected uintptr
+	withDarkPopupHook(func() {
+		selected, _, _ = procTrackPopupMenu.Call(
+			menu,
+			tpmRightButton|tpmReturnCmd,
+			uintptr(cursor.X), uintptr(cursor.Y),
+			0, hwnd, 0,
+		)
+	})
 	runtime.KeepAlive(entries)
 	return int32(selected)
 }
