@@ -82,9 +82,11 @@ var (
 	// mode so it matches the owner-drawn dark item background instead of
 	// showing a light frame around it. Both are guarded with Find() before
 	// use since they don't exist on older Windows 10 builds.
-	procSetPreferredAppMode = uxtheme.NewProc("#135")
-	procFlushMenuThemes     = uxtheme.NewProc("#136")
-	procDwmSetWindowAttribute = dwmapi.NewProc("DwmSetWindowAttribute")
+	procSetPreferredAppMode           = uxtheme.NewProc("#135")
+	procFlushMenuThemes               = uxtheme.NewProc("#136")
+	procAllowDarkModeForWindow        = uxtheme.NewProc("#133")
+	procRefreshImmersiveColorPolicy   = uxtheme.NewProc("#104")
+	procDwmSetWindowAttribute         = dwmapi.NewProc("DwmSetWindowAttribute")
 
 	windowCallback = syscall.NewCallback(windowProc)
 	trays          sync.Map // map[uintptr]*Tray, keyed by HWND
@@ -423,9 +425,26 @@ func applyMenuDarkMode(hwnd uintptr) {
 		return
 	}
 	dark := systemUsesDarkApps()
+
+	// This sequence follows the reverse-engineered order documented in
+	// ysc3839/win32-darkmode: set the app-wide preference, refresh the
+	// immersive color policy, then opt the specific window in. Ordinal 133
+	// (AllowDarkModeForWindow) is the one that actually darkens a window's
+	// own context menu — SetWindowTheme/DWM alone were not enough.
 	if err := procSetPreferredAppMode.Find(); err == nil {
 		procSetPreferredAppMode.Call(1) // AllowDark
 	}
+	if err := procRefreshImmersiveColorPolicy.Find(); err == nil {
+		procRefreshImmersiveColorPolicy.Call()
+	}
+	if err := procAllowDarkModeForWindow.Find(); err == nil {
+		darkArg := uintptr(0)
+		if dark {
+			darkArg = 1
+		}
+		procAllowDarkModeForWindow.Call(hwnd, darkArg)
+	}
+
 	theme := "Explorer"
 	if dark {
 		theme = "DarkMode_Explorer"
@@ -433,9 +452,8 @@ func applyMenuDarkMode(hwnd uintptr) {
 	if themePtr, err := syscall.UTF16PtrFromString(theme); err == nil {
 		procSetWindowTheme.Call(hwnd, uintptr(unsafe.Pointer(themePtr)), 0)
 	}
-	// SetWindowTheme alone leaves the popup menu's own non-client border and
-	// shadow light; DWMWA_USE_IMMERSIVE_DARK_MODE on the menu's owner window
-	// is what actually darkens that frame.
+	// Also darken the owner window's own frame (title bar), belt-and-braces;
+	// doesn't affect the popup menu border but is cheap and harmless.
 	value := int32(0)
 	if dark {
 		value = 1
