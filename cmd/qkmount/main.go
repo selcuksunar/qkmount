@@ -170,7 +170,22 @@ func serve(args []string) {
 
 	mgr.StartAllAuto()
 
+	srv := &server.Server{Store: store, Mgr: mgr}
+	srv.Quit = func() {
+		mgr.StopAll()
+		os.Exit(0)
+	}
+
 	var tr *tray.Tray
+	if useTray {
+		tr = startTray(mgr, store, st.WebBind, port)
+		if tr != nil {
+			defer tr.Stop()
+		}
+	}
+
+	// Start the reconcile ticker only after tr is set, so the goroutine never
+	// races the assignment above.
 	go func() {
 		// Periodically ensure auto-mount connections stay mounted.
 		t := time.NewTicker(15 * time.Second)
@@ -182,19 +197,6 @@ func serve(args []string) {
 			}
 		}
 	}()
-
-	srv := &server.Server{Store: store, Mgr: mgr}
-	srv.Quit = func() {
-		mgr.StopAll()
-		os.Exit(0)
-	}
-
-	if useTray {
-		tr = startTray(mgr, store, st.WebBind, port)
-		if tr != nil {
-			defer tr.Stop()
-		}
-	}
 
 	fmt.Printf("QKMount %s listening on http://%s:%d\n", version, st.WebBind, port)
 	if err := srv.ListenAndServe(st.WebBind, port); err != nil {

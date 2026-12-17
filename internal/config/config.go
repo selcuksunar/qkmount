@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"qkmount/internal/backend"
 )
@@ -49,9 +50,13 @@ type Config struct {
 	Settings    Settings      `json:"settings"`
 }
 
-// Store loads and saves the config file.
+// Store loads and saves the config file. It is safe for concurrent use: the
+// HTTP server reloads and reads it from a goroutine per request while the
+// mount manager reads it from its own goroutines.
 type Store struct {
 	Path string
+
+	mu   sync.RWMutex
 	data Config
 }
 
@@ -110,6 +115,14 @@ func Open(dir string) (*Store, error) {
 
 // Save writes the file with restrictive permissions.
 func (s *Store) Save() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.persistLocked()
+}
+
+// persistLocked marshals and writes the config. The caller must hold at least
+// a read lock (write lock when it has just mutated s.data).
+func (s *Store) persistLocked() error {
 	raw, err := json.MarshalIndent(&s.data, "", "  ")
 	if err != nil {
 		return err
@@ -135,6 +148,8 @@ func (s *Store) Reload() error {
 	if err := json.Unmarshal(raw, &fresh); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if fresh.Settings.MountRoot == "" {
 		fresh.Settings.MountRoot = s.data.Settings.MountRoot
 	}
@@ -149,13 +164,23 @@ func (s *Store) Reload() error {
 }
 
 // Settings returns current settings.
-func (s *Store) Settings() Settings { return s.data.Settings }
+func (s *Store) Settings() Settings {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.data.Settings
+}
 
 // SetSettings replaces settings.
-func (s *Store) SetSettings(v Settings) { s.data.Settings = v }
+func (s *Store) SetSettings(v Settings) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.Settings = v
+}
 
 // List returns connections sorted by name.
 func (s *Store) List() []*Connection {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	out := make([]*Connection, len(s.data.Connections))
 	copy(out, s.data.Connections)
 	sort.Slice(out, func(i, j int) bool {
@@ -166,6 +191,8 @@ func (s *Store) List() []*Connection {
 
 // Get finds a connection by id or name.
 func (s *Store) Get(idOrName string) *Connection {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	for _, c := range s.data.Connections {
 		if c.ID == idOrName || c.Name == idOrName {
 			return c
@@ -185,11 +212,13 @@ func (s *Store) Add(c *Connection) error {
 	if c.Options == nil {
 		c.Options = map[string]string{}
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if c.MountPoint == "" && runtime.GOOS != "windows" {
 		c.MountPoint = filepath.Join(s.data.Settings.MountRoot, sanitize(c.Name))
 	}
 	s.data.Connections = append(s.data.Connections, c)
-	return s.Save()
+	return s.persistLocked()
 }
 
 // Update replaces an existing connection by ID.
@@ -200,6 +229,8 @@ func (s *Store) Add(c *Connection) error {
 // it displays — an OAuth token is never shown — so a plain rename must not
 // drop the stored token.
 func (s *Store) Update(c *Connection) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for i, existing := range s.data.Connections {
 		if existing.ID == c.ID {
 			merged := map[string]string{}
@@ -222,7 +253,7 @@ func (s *Store) Update(c *Connection) error {
 			}
 			c.Options = merged
 			s.data.Connections[i] = c
-			return s.Save()
+			return s.persistLocked()
 		}
 	}
 	return errors.New("connection not found: " + c.ID)
@@ -230,6 +261,8 @@ func (s *Store) Update(c *Connection) error {
 
 // Remove deletes a connection by ID.
 func (s *Store) Remove(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	out := s.data.Connections[:0]
 	found := false
 	for _, c := range s.data.Connections {
@@ -243,7 +276,7 @@ func (s *Store) Remove(id string) error {
 		return errors.New("connection not found: " + id)
 	}
 	s.data.Connections = out
-	return s.Save()
+	return s.persistLocked()
 }
 
 // Redacted returns a copy safe to expose to the UI (secrets replaced by "*").
