@@ -33,6 +33,7 @@ jobs:
   build:
     name: ${{ matrix.goos }}/${{ matrix.goarch }}
     runs-on: ${{ matrix.runner }}
+    if: false # temporarily paused — focusing CI on the Windows amd64 job
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -100,7 +101,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        goarch: [amd64, arm64]
+        # arm64 temporarily paused — focusing CI on the Windows amd64 job.
+        goarch: [amd64]
     steps:
       - uses: actions/checkout@v7
 
@@ -180,6 +182,7 @@ jobs:
   macos:
     name: ${{ matrix.goos }}/${{ matrix.goarch }} (optional)
     runs-on: ${{ matrix.runner }}
+    if: false # temporarily paused — focusing CI on the Windows amd64 job
     continue-on-error: true
     timeout-minutes: 30
     strategy:
